@@ -181,7 +181,7 @@ class FinanzaWidget:AppWidgetProvider(){
   }
   val dateText=if(quoteTime>0)SimpleDateFormat("d MMM yyyy HH:mm",Locale.ITALY).format(Date(quoteTime)) else ""
   rv.setTextViewText(R.id.footer,when{quoteTime<=0->"Nessuna quotazione";sourceError->"Fonte non raggiungibile · ultima quotazione "+dateText;fresh->"Aggiornato · "+dateText;else->"Ultima quotazione · "+dateText})
-  rv.setTextColor(R.id.footer,if(sourceError)Color.parseColor("#FF7A90") else Color.parseColor("#A9B8CA"))
+  rv.setTextColor(R.id.footer,Color.parseColor("#A9B8CA"))
   return rv
  }
 }
