@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -52,3 +55,10 @@ jobs:
         with:
           name: BixiFinanza-apk
           path: BixiFinanza.apk
+
+      - name: Publish APK in Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "Bixi Finanza" --notes "Ultima versione compilata automaticamente."
+          gh release upload latest BixiFinanza.apk --clobber
