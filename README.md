@@ -1,6 +1,6 @@
 # Bixi Finanza
 
-App Android personale con widget per vedere se i propri titoli salgono o scendono.
+App Android personale con widget per aggiornarsi sui propri titoli in borsa. 
 
 - Inserisci i titoli con ISIN o ticker.
 - Vedi prezzo attuale e variazione 1G / 1S / 1M / 1A.
