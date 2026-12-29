@@ -139,11 +139,24 @@ fun fmtChange(it:Item):String{val p=changePct(it);if(p.isNaN())return "—";retu
 object RefreshScheduler{
  fun minutes(c:Context)=Store.prefs(c).getInt("refreshMinutes",30)
  fun schedule(c:Context){
+  try{
   val js=c.getSystemService(JobScheduler::class.java);val mins=minutes(c)
   if(mins<=0){js.cancel(77);return}
+  val ms=mins*60_000L
+  if(js.getPendingJob(77)?.intervalMillis==ms)return
   val job=JobInfo.Builder(77,ComponentName(c,RefreshJobService::class.java))
-   .setPeriodic(mins*60_000L,5*60_000L).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).build()
+   .setPeriodic(ms,5*60_000L).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).build()
   js.schedule(job)
+  }catch(e:Exception){}
+ }
+ fun manual(c:Context){
+  try{
+   Store.prefs(c).edit().putBoolean("widgetUpdating",true).apply()
+   val extras=PersistableBundle();extras.putBoolean("manual",true)
+   val job=JobInfo.Builder(78,ComponentName(c,RefreshJobService::class.java))
+    .setExtras(extras).setOverrideDeadline(0).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build()
+   c.getSystemService(JobScheduler::class.java).schedule(job)
+  }catch(e:Exception){Store.prefs(c).edit().putBoolean("widgetUpdating",false).apply()}
  }
 }
 class RefreshJobService:JobService(){
@@ -151,12 +164,16 @@ class RefreshJobService:JobService(){
   thread{
    try{
     val cal=Calendar.getInstance();val day=cal.get(Calendar.DAY_OF_WEEK);val mins=cal.get(Calendar.HOUR_OF_DAY)*60+cal.get(Calendar.MINUTE)
+    val manual=params?.extras?.getBoolean("manual",false)?:false
     val marketTime=day in Calendar.MONDAY..Calendar.FRIDAY&&mins in 9*60..17*60+50
-    if(marketTime){
-     currentPeriod=period(this);val items=Store.load(this);items.forEach{fetchItem(it)};Store.save(this,items);Fresh.mark(this,items)
+    if(manual||marketTime){
+     if(manual){val mm=AppWidgetManager.getInstance(this);mm.getAppWidgetIds(ComponentName(this,FinanzaWidget::class.java)).forEach{id->mm.updateAppWidget(id,FinanzaWidget().build(this,Store.load(this)))}}
+     currentPeriod=period(this);val items=Store.load(this);items.forEach{fetchItem(it)};val latest=Store.load(this).map{x->items.find{it.symbol==x.symbol}?:x};Store.save(this,latest);Fresh.mark(this,latest)
     }
     val m=AppWidgetManager.getInstance(this);m.getAppWidgetIds(ComponentName(this,FinanzaWidget::class.java)).forEach{id->m.updateAppWidget(id,FinanzaWidget().build(this,Store.load(this)))}
    }catch(e:Exception){}
+   Store.prefs(this).edit().putBoolean("widgetUpdating",false).apply()
+   try{val m=AppWidgetManager.getInstance(this);m.getAppWidgetIds(ComponentName(this,FinanzaWidget::class.java)).forEach{id->m.updateAppWidget(id,FinanzaWidget().build(this,Store.load(this)))}}catch(e:Exception){}
    jobFinished(params,false)
   }
   return true
@@ -167,13 +184,10 @@ class FinanzaWidget:AppWidgetProvider(){
  override fun onUpdate(c:Context,m:AppWidgetManager,ids:IntArray){RefreshScheduler.schedule(c);try{val cached=Store.load(c);ids.forEach{id->m.updateAppWidget(id,build(c,cached))}}catch(e:Exception){}}
  override fun onReceive(c:Context,i:Intent){super.onReceive(c,i)
   if(i.action=="app.bixifinanza.PERIOD"){Store.prefs(c).edit().putString("period",i.getStringExtra("p")?:"1G").apply()}
-  if(i.action=="app.bixifinanza.REFRESH"||i.action=="app.bixifinanza.PERIOD"){val m=AppWidgetManager.getInstance(c);refresh(c,m,m.getAppWidgetIds(ComponentName(c,FinanzaWidget::class.java)))}}
- private fun refresh(c:Context,m:AppWidgetManager,ids:IntArray){
-  currentPeriod=period(c)
-  // Disegna subito con i dati in cache: il widget non deve restare vuoto in attesa della rete
-  try{val cached=Store.load(c);ids.forEach{id->m.updateAppWidget(id,build(c,cached))}}catch(e:Exception){}
-  val pending=goAsync();thread{try{val items=Store.load(c);items.forEach{fetchItem(it)};Store.save(c,items);Fresh.mark(c,items);ids.forEach{id->m.updateAppWidget(id,build(c,items))}}catch(e:Exception){}finally{pending.finish()}}
- }
+  if(i.action=="app.bixifinanza.REFRESH"||i.action=="app.bixifinanza.PERIOD"){
+   val m=AppWidgetManager.getInstance(c);try{val cached=Store.load(c);m.getAppWidgetIds(ComponentName(c,FinanzaWidget::class.java)).forEach{id->m.updateAppWidget(id,build(c,cached))}}catch(e:Exception){}
+   RefreshScheduler.manual(c)
+  }}
  fun build(c:Context,items:List<Item>):RemoteViews{
   val rv=RemoteViews(c.packageName,R.layout.widget);rv.removeAllViews(R.id.rows)
   // Tocco ovunque fuori dai periodi apre l'app; i periodi hanno il loro PendingIntent e vincono
@@ -183,7 +197,8 @@ class FinanzaWidget:AppWidgetProvider(){
   rv.setOnClickPendingIntent(R.id.refresh,refreshPi)
   val quoteTime=items.map{it.time}.maxOrNull()?:0
   val sourceError=items.isNotEmpty()&&items.any{it.error.isNotBlank()||it.price.isNaN()}
-  val fresh=!sourceError&&quoteTime>0&&System.currentTimeMillis()-quoteTime<=Fresh.MAX_AGE_MS
+  val intervalMins=RefreshScheduler.minutes(c);val maxAge=when{intervalMins<=0->12L*60*60*1000;intervalMins>=60->75L*60*1000;else->Fresh.MAX_AGE_MS}
+  val fresh=!sourceError&&quoteTime>0&&System.currentTimeMillis()-quoteTime<=maxAge
   rv.setImageViewResource(R.id.dot,if(fresh)R.drawable.dot else R.drawable.dot_red)
   val theme=Store.prefs(c).getString("theme","Vetro")
   val noBg=theme=="Senza sfondo"
@@ -210,7 +225,7 @@ class FinanzaWidget:AppWidgetProvider(){
    row.setOnClickPendingIntent(R.id.row_root,openApp);row.setOnClickPendingIntent(R.id.ticker,openApp);row.setOnClickPendingIntent(R.id.price,openApp);rv.addView(R.id.rows,row)
   }
   val dateText=if(quoteTime>0)SimpleDateFormat("d MMM yyyy HH:mm",Locale.ITALY).format(Date(quoteTime)) else ""
-  rv.setTextViewText(R.id.footer,when{quoteTime<=0->"Nessuna quotazione";sourceError->"Fonte non raggiungibile · ultima quotazione "+dateText;fresh->"Aggiornato · "+dateText;else->"Ultima quotazione · "+dateText})
+  rv.setTextViewText(R.id.footer,when{Store.prefs(c).getBoolean("widgetUpdating",false)->"Aggiornamento…";quoteTime<=0->"Nessuna quotazione";sourceError->"Fonte non raggiungibile · ultima quotazione "+dateText;fresh->"Aggiornato · "+dateText;else->"Ultima quotazione · "+dateText})
   rv.setTextColor(R.id.footer,Color.parseColor("#A9B8CA"))
   return rv
  }
@@ -317,6 +332,6 @@ class MainActivity:Activity(){
    }}
   }.setNegativeButton("Annulla",null).show()
  }
- fun refreshAll(){if(updating)return;updating=true;render();currentPeriod=period(this);val snapshot=items.toList();thread{snapshot.forEach{fetchItem(it)};Fresh.mark(this,snapshot);runOnUiThread{updating=false;Store.save(this,items);render();updateWidget()}}}
- fun updateWidget(){sendBroadcast(Intent(this,FinanzaWidget::class.java).setAction("app.bixifinanza.REFRESH"))}
+ fun refreshAll(){if(updating)return;updating=true;Handler(Looper.getMainLooper()).postDelayed({if(updating)render()},180);currentPeriod=period(this);val snapshot=items.toList();thread{snapshot.forEach{fetchItem(it)};Fresh.mark(this,snapshot);runOnUiThread{updating=false;Store.save(this,items);render();updateWidget()}}}
+ fun updateWidget(){val m=AppWidgetManager.getInstance(this);val w=FinanzaWidget();m.getAppWidgetIds(ComponentName(this,FinanzaWidget::class.java)).forEach{id->m.updateAppWidget(id,w.build(this,items))}}
 }
