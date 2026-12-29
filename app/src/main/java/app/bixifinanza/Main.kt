@@ -1,6 +1,7 @@
 package app.bixifinanza
 import android.app.*
 import android.appwidget.*
+import android.app.job.*
 import android.content.*
 import android.graphics.*
 import android.graphics.drawable.*
@@ -135,8 +136,35 @@ fun changePct(it:Item):Double=if(!it.varPct.isNaN())it.varPct else if(it.price.i
 fun fmtChange(it:Item):String{val p=changePct(it);if(p.isNaN())return "—";return (if(p>=0)"+" else "")+String.format(Locale.ITALY,"%.2f%%",p)}
 
 
+object RefreshScheduler{
+ fun minutes(c:Context)=Store.prefs(c).getInt("refreshMinutes",30)
+ fun schedule(c:Context){
+  val js=c.getSystemService(JobScheduler::class.java);val mins=minutes(c)
+  if(mins<=0){js.cancel(77);return}
+  val job=JobInfo.Builder(77,ComponentName(c,RefreshJobService::class.java))
+   .setPeriodic(mins*60_000L,5*60_000L).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).build()
+  js.schedule(job)
+ }
+}
+class RefreshJobService:JobService(){
+ override fun onStartJob(params:JobParameters?):Boolean{
+  thread{
+   try{
+    val cal=Calendar.getInstance();val day=cal.get(Calendar.DAY_OF_WEEK);val mins=cal.get(Calendar.HOUR_OF_DAY)*60+cal.get(Calendar.MINUTE)
+    val marketTime=day in Calendar.MONDAY..Calendar.FRIDAY&&mins in 9*60..17*60+50
+    if(marketTime){
+     currentPeriod=period(this);val items=Store.load(this);items.forEach{fetchItem(it)};Store.save(this,items);Fresh.mark(this,items)
+    }
+    val m=AppWidgetManager.getInstance(this);m.getAppWidgetIds(ComponentName(this,FinanzaWidget::class.java)).forEach{id->m.updateAppWidget(id,FinanzaWidget().build(this,Store.load(this)))}
+   }catch(e:Exception){}
+   jobFinished(params,false)
+  }
+  return true
+ }
+ override fun onStopJob(params:JobParameters?)=true
+}
 class FinanzaWidget:AppWidgetProvider(){
- override fun onUpdate(c:Context,m:AppWidgetManager,ids:IntArray){refresh(c,m,ids)}
+ override fun onUpdate(c:Context,m:AppWidgetManager,ids:IntArray){RefreshScheduler.schedule(c);try{val cached=Store.load(c);ids.forEach{id->m.updateAppWidget(id,build(c,cached))}}catch(e:Exception){}}
  override fun onReceive(c:Context,i:Intent){super.onReceive(c,i)
   if(i.action=="app.bixifinanza.PERIOD"){Store.prefs(c).edit().putString("period",i.getStringExtra("p")?:"1G").apply()}
   if(i.action=="app.bixifinanza.REFRESH"||i.action=="app.bixifinanza.PERIOD"){val m=AppWidgetManager.getInstance(c);refresh(c,m,m.getAppWidgetIds(ComponentName(c,FinanzaWidget::class.java)))}}
@@ -146,11 +174,13 @@ class FinanzaWidget:AppWidgetProvider(){
   try{val cached=Store.load(c);ids.forEach{id->m.updateAppWidget(id,build(c,cached))}}catch(e:Exception){}
   val pending=goAsync();thread{try{val items=Store.load(c);items.forEach{fetchItem(it)};Store.save(c,items);Fresh.mark(c,items);ids.forEach{id->m.updateAppWidget(id,build(c,items))}}catch(e:Exception){}finally{pending.finish()}}
  }
- private fun build(c:Context,items:List<Item>):RemoteViews{
+ fun build(c:Context,items:List<Item>):RemoteViews{
   val rv=RemoteViews(c.packageName,R.layout.widget);rv.removeAllViews(R.id.rows)
   // Tocco ovunque fuori dai periodi apre l'app; i periodi hanno il loro PendingIntent e vincono
   val openApp=PendingIntent.getActivity(c,0,Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
   rv.setOnClickPendingIntent(R.id.root,openApp);rv.setOnClickPendingIntent(R.id.eur,openApp);rv.setOnClickPendingIntent(R.id.footer,openApp);rv.setOnClickPendingIntent(R.id.rows,openApp)
+  val refreshPi=PendingIntent.getBroadcast(c,99,Intent(c,FinanzaWidget::class.java).setAction("app.bixifinanza.REFRESH").setData(android.net.Uri.parse("bixi://refresh")),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+  rv.setOnClickPendingIntent(R.id.refresh,refreshPi)
   val quoteTime=items.map{it.time}.maxOrNull()?:0
   val sourceError=items.isNotEmpty()&&items.any{it.error.isNotBlank()||it.price.isNaN()}
   val fresh=!sourceError&&quoteTime>0&&System.currentTimeMillis()-quoteTime<=Fresh.MAX_AGE_MS
@@ -187,9 +217,9 @@ class FinanzaWidget:AppWidgetProvider(){
 }
 
 class MainActivity:Activity(){
- var items=mutableListOf<Item>()
+ var items=mutableListOf<Item>();var updating=false
  fun dp(v:Int)=(v*resources.displayMetrics.density).toInt()
- override fun onCreate(b:Bundle?){super.onCreate(b);items=Store.load(this);render();refreshAll()}
+ override fun onCreate(b:Bundle?){super.onCreate(b);items=Store.load(this);RefreshScheduler.schedule(this);render();refreshAll()}
  fun rounded(color:Int,radius:Int,stroke:Int=0):GradientDrawable{val g=GradientDrawable();g.setColor(color);g.cornerRadius=dp(radius).toFloat();if(stroke!=0)g.setStroke(dp(1),stroke);return g}
  fun tv(s:String,size:Float,bold:Boolean=false,color:Int=Color.WHITE):TextView{val t=TextView(this);t.text=s;t.textSize=size;if(bold)t.typeface=Typeface.create("sans-serif-medium",Typeface.BOLD);t.setTextColor(color);t.includeFontPadding=false;return t}
  fun pill(s:String,bg:Int,fg:Int,size:Float=11f):TextView{val t=tv(s,size,true,fg);t.background=rounded(bg,999);t.setPadding(dp(8),dp(3),dp(8),dp(3));return t}
@@ -244,11 +274,13 @@ class MainActivity:Activity(){
   fun halfButton(label:String,filled:Boolean,fn:()->Unit){
    val b=tv(label,14f,true,if(filled)Color.parseColor("#0C1A2E") else Color.parseColor("#D6E1EE"));b.gravity=Gravity.CENTER;b.isSingleLine=true
    b.background=rounded(if(filled)Color.parseColor("#8FB8D8") else Color.parseColor("#16283F"),999,if(filled)0 else Color.parseColor("#2A405C"))
-   b.setPadding(0,dp(12),0,dp(12));b.setOnClickListener{fn()}
+   b.setPadding(0,dp(12),0,dp(12));b.isClickable=true
+   b.setOnTouchListener{_,e->when(e.action){MotionEvent.ACTION_DOWN->{b.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.75f).setDuration(80).start()};MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL->{b.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start()}};false}
+   b.setOnClickListener{fn()}
    val lp=LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f);if(btnRow.childCount>0)lp.leftMargin=dp(10);btnRow.addView(b,lp)
   }
   halfButton("+  AGGIUNGI TITOLO",true){addDialog()}
-  halfButton("↻  AGGIORNA",false){refreshAll()}
+  halfButton(if(updating)"↻  AGGIORNAMENTO…" else "↻  AGGIORNA",updating){if(!updating)refreshAll()}
   val brlp=LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);brlp.topMargin=dp(2);root.addView(btnRow,brlp)
   // Tema: solo widget
   val themeName=Store.prefs(this).getString("theme","Vetro")?:"Vetro"
@@ -257,7 +289,17 @@ class MainActivity:Activity(){
   themeBtn.setOnClickListener{
    val themes=arrayOf("Vetro","Scuro OLED","Senza sfondo");AlertDialog.Builder(this).setTitle("Tema widget").setItems(themes){_,i->Store.prefs(this).edit().putString("theme",themes[i]).apply();render();updateWidget()}.show()
   }
-  val tblp=LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);tblp.topMargin=dp(10);root.addView(themeBtn,tblp)
+  val optRow=LinearLayout(this);optRow.orientation=LinearLayout.HORIZONTAL
+  themeBtn.textSize=12f;optRow.addView(themeBtn,LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f))
+  val mins=RefreshScheduler.minutes(this)
+  val intBtn=tv("⏱  AGGIORNA: "+(if(mins<=0)"MANUALE" else mins.toString()+" MIN"),12f,true,Color.parseColor("#D6E1EE"));intBtn.gravity=Gravity.CENTER
+  intBtn.background=rounded(Color.parseColor("#2E435F"),12);intBtn.setPadding(0,dp(11),0,dp(11))
+  intBtn.setOnClickListener{
+   val labels=arrayOf("15 minuti","30 minuti","60 minuti","Solo manuale");val values=arrayOf(15,30,60,0)
+   AlertDialog.Builder(this).setTitle("Aggiornamento automatico").setItems(labels){_,i->Store.prefs(this).edit().putInt("refreshMinutes",values[i]).apply();RefreshScheduler.schedule(this);render()}.show()
+  }
+  val ilp=LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f);ilp.leftMargin=dp(10);optRow.addView(intBtn,ilp)
+  val tblp=LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);tblp.topMargin=dp(10);root.addView(optRow,tblp)
   val t=items.map{it.time}.maxOrNull()?:0
   val foot=tv(if(t>0)"Ultimo aggiornamento: "+SimpleDateFormat("d MMM yyyy HH:mm",Locale.ITALY).format(Date(t)) else "",11f,false,Color.parseColor("#7286A0"))
   foot.gravity=Gravity.CENTER;foot.setPadding(0,dp(12),0,0);root.addView(foot)
@@ -275,6 +317,6 @@ class MainActivity:Activity(){
    }}
   }.setNegativeButton("Annulla",null).show()
  }
- fun refreshAll(){currentPeriod=period(this);val snapshot=items.toList();thread{snapshot.forEach{fetchItem(it)};Fresh.mark(this,snapshot);runOnUiThread{Store.save(this,items);render();updateWidget()}}}
+ fun refreshAll(){if(updating)return;updating=true;render();currentPeriod=period(this);val snapshot=items.toList();thread{snapshot.forEach{fetchItem(it)};Fresh.mark(this,snapshot);runOnUiThread{updating=false;Store.save(this,items);render();updateWidget()}}}
  fun updateWidget(){sendBroadcast(Intent(this,FinanzaWidget::class.java).setAction("app.bixifinanza.REFRESH"))}
 }
