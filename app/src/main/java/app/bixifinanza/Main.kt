@@ -151,7 +151,9 @@ class FinanzaWidget:AppWidgetProvider(){
   // Tocco ovunque fuori dai periodi apre l'app; i periodi hanno il loro PendingIntent e vincono
   val openApp=PendingIntent.getActivity(c,0,Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
   rv.setOnClickPendingIntent(R.id.root,openApp);rv.setOnClickPendingIntent(R.id.eur,openApp);rv.setOnClickPendingIntent(R.id.footer,openApp);rv.setOnClickPendingIntent(R.id.rows,openApp)
-  val fresh=Fresh.isFresh(c,items)
+  val quoteTime=items.map{it.time}.maxOrNull()?:0
+  val sourceError=items.isNotEmpty()&&items.any{it.error.isNotBlank()||it.price.isNaN()}
+  val fresh=!sourceError&&quoteTime>0&&System.currentTimeMillis()-quoteTime<=Fresh.MAX_AGE_MS
   rv.setImageViewResource(R.id.dot,if(fresh)R.drawable.dot else R.drawable.dot_red)
   val theme=Store.prefs(c).getString("theme","Vetro")
   val noBg=theme=="Senza sfondo"
@@ -177,9 +179,9 @@ class FinanzaWidget:AppWidgetProvider(){
    row.setViewVisibility(R.id.divider,if(idx==0||noBg)View.GONE else View.VISIBLE)
    row.setOnClickPendingIntent(R.id.row_root,openApp);row.setOnClickPendingIntent(R.id.ticker,openApp);row.setOnClickPendingIntent(R.id.price,openApp);rv.addView(R.id.rows,row)
   }
-  val t=items.map{it.time}.maxOrNull()?:0
-  rv.setTextViewText(R.id.footer,if(t>0)"Aggiornato · "+SimpleDateFormat("d MMM yyyy HH:mm",Locale.ITALY).format(Date(t))+(if(fresh)"" else " · non aggiornato") else "Nessuna quotazione")
-  rv.setTextColor(R.id.footer,if(fresh)Color.parseColor("#A9B8CA") else Color.parseColor("#FF7A90"))
+  val dateText=if(quoteTime>0)SimpleDateFormat("d MMM yyyy HH:mm",Locale.ITALY).format(Date(quoteTime)) else ""
+  rv.setTextViewText(R.id.footer,when{quoteTime<=0->"Nessuna quotazione";sourceError->"Fonte non raggiungibile · ultima quotazione "+dateText;fresh->"Aggiornato · "+dateText;else->"Ultima quotazione · "+dateText})
+  rv.setTextColor(R.id.footer,if(sourceError)Color.parseColor("#FF7A90") else Color.parseColor("#A9B8CA"))
   return rv
  }
 }
